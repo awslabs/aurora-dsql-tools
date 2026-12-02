@@ -57,3 +57,14 @@ pub(crate) fn check_statement(
 ) {
     errors::check(stmt, raw_sql, diagnostics);
 }
+
+/// Returns `false` when no rule recognizes the unparseable statement.
+pub(crate) fn check_unparsed_statement(raw_sql: &str, diagnostics: &mut Vec<Diagnostic>) -> bool {
+    match errors::scan_unparsed_routine(raw_sql) {
+        Some(routine) => {
+            errors::check_unparsed_routine(&routine, raw_sql, diagnostics);
+            true
+        }
+        None => false,
+    }
+}

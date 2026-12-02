@@ -263,3 +263,18 @@ ALTER SEQUENCE _clean_seq OWNER TO CURRENT_USER;
 -- label: alter-sequence-rename
 ALTER SEQUENCE _clean_seq RENAME TO _clean_seq_renamed;
 
+-- label: create-function-plpgsql
+CREATE FUNCTION _clean_plpgsql_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+
+-- label: create-procedure-plpgsql
+CREATE PROCEDURE _clean_plpgsql_proc() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$;
+
+-- label: call-procedure
+CALL _clean_plpgsql_proc();
+
+-- label: create-procedure-sql
+CREATE PROCEDURE _clean_sql_proc() LANGUAGE sql AS $$ SELECT 1 $$;
+
+-- label: do-block
+DO $$ BEGIN NULL; END $$;
+
