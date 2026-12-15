@@ -775,6 +775,77 @@ fn unsupported_routine_languages_name_the_language() {
 }
 
 #[test]
+fn malformed_routines_are_parse_errors() {
+    for sql in [
+        "DO;",
+        "DO LANGUAGE plpgsql;",
+        "DO body;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql;",
+        "CREATE PROCEDURE p(a INT LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$ GARBAGE;",
+    ] {
+        let diags = lint_sql(sql);
+        assert!(
+            diags.iter().any(|d| d.rule == LintRule::ParseError),
+            "{sql}: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn routines_with_a_quoted_body_need_a_language() {
+    for sql in [
+        "CREATE PROCEDURE p() AS $$ BEGIN NULL; END $$;",
+        "CREATE FUNCTION f() RETURNS INT AS $$ SELECT 1 $$;",
+    ] {
+        let diags = lint_sql(sql);
+        assert_eq!(diags.len(), 1, "{sql}: {diags:?}");
+        assert_eq!(
+            diags[0].rule,
+            LintRule::MissingRoutineLanguage,
+            "{sql}: {diags:?}"
+        );
+    }
+    // A RETURN body is SQL without a LANGUAGE clause.
+    assert!(lint_sql("CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1;").is_empty());
+}
+
+#[test]
+fn plpgsql_exception_handlers_are_reported() {
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 0; END $$;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (1); EXCEPTION WHEN unique_violation THEN NULL; END $$;",
+        "DO $$ BEGIN PERFORM 1; exception when others then null; END $$;",
+        "DO LANGUAGE plpgsql $body$ BEGIN PERFORM 1; EXCEPTION\n  WHEN others THEN NULL; END $body$;",
+    ] {
+        let diags = lint_sql(sql);
+        assert_eq!(diags.len(), 1, "{sql}: {diags:?}");
+        assert_eq!(
+            diags[0].rule,
+            LintRule::UnsupportedPlpgsqlExceptionBlock,
+            "{sql}: {diags:?}"
+        );
+    }
+
+    for sql in [
+        "DO $$ BEGIN RAISE EXCEPTION 'bad id'; END $$;",
+        "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = 'P0001'; END $$;",
+        "DO $$ BEGIN RAISE NOTICE 'EXCEPTION WHEN others'; END $$;",
+        "DO $$ BEGIN -- EXCEPTION WHEN others\n NULL; END $$;",
+        "CREATE FUNCTION f() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'EXCEPTION WHEN' $$;",
+    ] {
+        let diags = lint_sql(sql);
+        assert!(diags.is_empty(), "{sql}: {diags:?}");
+    }
+
+    let diags = lint_sql(
+        "SELECT 1;\nCREATE PROCEDURE p() LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'x';\nEXCEPTION\n  WHEN others THEN NULL;\nEND\n$$;",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].line, 5, "{diags:?}");
+}
+
+#[test]
 fn validated_identity_alter_semantics() {
     for cache in [1, 65536] {
         let sql = format!(

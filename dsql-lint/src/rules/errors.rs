@@ -4,13 +4,12 @@ use sqlparser::ast::{
     visit_expressions, AlterColumnOperation, AlterFunctionKind, AlterFunctionOperation,
     AlterRoleOperation, AlterSequence, AlterSequenceOperation, AlterStatistics,
     AlterStatisticsOperation, AlterTableOperation, ColumnDef, ColumnOption, ColumnOptionDef,
-    ConstraintReferenceMatchKind, CopyTarget, CreateTableOptions, DataType, DeclareType,
-    ExactNumberInfo, Expr, ForeignKeyConstraint, GeneratedAs, IndexOption, ObjectType, OrderBySort,
-    RoleOption, SequenceOptions, Set, SqlOption, Statement, TableConstraint,
+    ConstraintReferenceMatchKind, CopyTarget, CreateFunctionBody, CreateTableOptions, DataType,
+    DeclareType, ExactNumberInfo, Expr, ForeignKeyConstraint, GeneratedAs, IndexOption, ObjectType,
+    OrderBySort, RoleOption, SequenceOptions, Set, SqlOption, Statement, TableConstraint,
     TransactionIsolationLevel, TransactionMode, UnaryOperator, Value, ValueWithSpan,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::lint::{Diagnostic, FixResult, LintRule};
@@ -1143,30 +1142,58 @@ fn check_unsupported_statements(
             ));
         }
         Statement::CreateFunction(cf) => {
-            let is_supported_language = cf
-                .language
+            let has_string_body = cf
+                .function_body
                 .as_ref()
-                .map(|l| is_supported_routine_language(&l.value))
-                .unwrap_or(true);
-            if !is_supported_language {
-                let lang_info = cf
-                    .language
-                    .as_ref()
-                    .map(|l| format!(" (LANGUAGE {})", l.value))
-                    .unwrap_or_default();
+                .and_then(function_body_text)
+                .is_some();
+            match &cf.language {
+                Some(language) if !is_supported_routine_language(&language.value) => {
+                    diagnostics.push(error(
+                        LintRule::UnsupportedCreateFunctionNonSql,
+                        find_line(raw_sql, "create function"),
+                        format!(
+                            "CREATE FUNCTION (LANGUAGE {}) is not supported in DSQL. Only LANGUAGE SQL and plpgsql are allowed.",
+                            language.value
+                        ),
+                        "Use LANGUAGE SQL or plpgsql, or implement in application layer.",
+                        FixResult::Unfixable,
+                    ));
+                }
+                None if has_string_body => {
+                    diagnostics.push(missing_routine_language("CREATE FUNCTION", raw_sql));
+                }
+                _ => {}
+            }
+            if is_plpgsql(cf.language.as_ref().map(|l| l.value.as_str())) {
+                if let Some(body) = cf.function_body.as_ref().and_then(function_body_text) {
+                    check_plpgsql_body(body, raw_sql, diagnostics);
+                }
+            }
+        }
+        Statement::CreatePostgresProcedure(cp) => match &cp.language {
+            Some(language) if !is_supported_routine_language(&language.value) => {
                 diagnostics.push(error(
-                    LintRule::UnsupportedCreateFunctionNonSql,
-                    find_line(raw_sql, "create function"),
+                    LintRule::UnsupportedCreateProcedure,
+                    find_line(raw_sql, "procedure"),
                     format!(
-                        "CREATE FUNCTION{lang_info} is not supported in DSQL. Only LANGUAGE SQL and plpgsql are allowed."
+                        "CREATE PROCEDURE (LANGUAGE {}) is not supported in DSQL. Only LANGUAGE SQL and plpgsql are allowed.",
+                        language.value
                     ),
                     "Use LANGUAGE SQL or plpgsql, or implement in application layer.",
                     FixResult::Unfixable,
                 ));
             }
-        }
-        // Only the unquoted-body form parses; PostgreSQL rejects it. The
-        // `AS $$ ... $$` form is checked by `check_unparsed_routine`.
+            None => diagnostics.push(missing_routine_language("CREATE PROCEDURE", raw_sql)),
+            Some(language) => {
+                if is_plpgsql(Some(&language.value)) {
+                    if let Some(body) = routine_body_text(&cp.body) {
+                        check_plpgsql_body(body, raw_sql, diagnostics);
+                    }
+                }
+            }
+        },
+        // The `AS BEGIN ... END` form, which PostgreSQL rejects.
         Statement::CreateProcedure { .. } => {
             diagnostics.push(error(
                 LintRule::UnsupportedCreateProcedure,
@@ -1176,6 +1203,26 @@ fn check_unsupported_statements(
                 FixResult::Unfixable,
             ));
         }
+        // DO defaults to LANGUAGE plpgsql.
+        Statement::Do(do_block) => match &do_block.language {
+            Some(language) if !is_plpgsql(Some(&language.value)) => {
+                diagnostics.push(error(
+                    LintRule::UnsupportedDoNonPlpgsql,
+                    find_line(raw_sql, "do"),
+                    format!(
+                        "DO (LANGUAGE {}) is not supported in DSQL. Only LANGUAGE plpgsql is allowed.",
+                        language.value
+                    ),
+                    "Use LANGUAGE plpgsql or implement in application layer.",
+                    FixResult::Unfixable,
+                ));
+            }
+            _ => {
+                if let Some(body) = routine_body_text(&do_block.code) {
+                    check_plpgsql_body(body, raw_sql, diagnostics);
+                }
+            }
+        },
 
         // CREATE DATABASE
         Statement::CreateDatabase { .. } => {
@@ -1722,97 +1769,75 @@ fn is_supported_routine_language(language: &str) -> bool {
     language.eq_ignore_ascii_case("sql") || language.eq_ignore_ascii_case("plpgsql")
 }
 
-/// A PostgreSQL routine statement the bundled parser rejects, with its
-/// `LANGUAGE` name if one is given.
-pub(crate) enum UnparsedRoutine {
-    CreateProcedure(Option<String>),
-    Do(Option<String>),
+fn is_plpgsql(language: Option<&str>) -> bool {
+    language.is_some_and(|l| l.eq_ignore_ascii_case("plpgsql"))
 }
 
-/// Recognize `CREATE [OR REPLACE] PROCEDURE` and `DO` from tokens, so a
-/// quoted body stays one opaque token.
-pub(crate) fn scan_unparsed_routine(raw_sql: &str) -> Option<UnparsedRoutine> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, raw_sql)
-        .tokenize()
-        .ok()?;
-    let tokens: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
-    let is_kw = |t: &Token, kw: Keyword| matches!(t, Token::Word(w) if w.keyword == kw && w.quote_style.is_none());
-    match tokens.as_slice() {
-        [d, rest @ ..] if is_kw(d, Keyword::DO) => {
-            Some(UnparsedRoutine::Do(routine_language(rest)))
-        }
-        [c, o, r, p, rest @ ..]
-            if is_kw(c, Keyword::CREATE)
-                && is_kw(o, Keyword::OR)
-                && is_kw(r, Keyword::REPLACE)
-                && is_kw(p, Keyword::PROCEDURE) =>
-        {
-            Some(UnparsedRoutine::CreateProcedure(routine_language(rest)))
-        }
-        [c, p, rest @ ..] if is_kw(c, Keyword::CREATE) && is_kw(p, Keyword::PROCEDURE) => {
-            Some(UnparsedRoutine::CreateProcedure(routine_language(rest)))
-        }
+/// The text of a quoted routine body.
+fn routine_body_text(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::DollarQuotedString(s),
+            ..
+        }) => Some(&s.value),
+        Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s),
+            ..
+        }) => Some(s),
         _ => None,
     }
 }
 
-/// `LANGUAGE` outside parentheses, so a parameter named `language` is skipped.
-fn routine_language(tokens: &[&Token]) -> Option<String> {
-    let mut depth = 0;
-    for (i, token) in tokens.iter().enumerate() {
-        match token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth -= 1,
-            Token::Word(w)
-                if depth == 0 && w.keyword == Keyword::LANGUAGE && w.quote_style.is_none() =>
-            {
-                return match tokens.get(i + 1) {
-                    Some(Token::Word(name)) => Some(name.value.clone()),
-                    Some(Token::SingleQuotedString(name)) => Some(name.clone()),
-                    _ => None,
-                };
-            }
-            _ => {}
-        }
+fn function_body_text(body: &CreateFunctionBody) -> Option<&str> {
+    match body {
+        CreateFunctionBody::AsBeforeOptions { body, .. }
+        | CreateFunctionBody::AsAfterOptions(body) => routine_body_text(body),
+        _ => None,
     }
-    None
 }
 
-pub(crate) fn check_unparsed_routine(
-    routine: &UnparsedRoutine,
-    raw_sql: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    match routine {
-        UnparsedRoutine::CreateProcedure(Some(language))
-            if !is_supported_routine_language(language) =>
-        {
-            diagnostics.push(error(
-                LintRule::UnsupportedCreateProcedure,
-                find_line(raw_sql, "procedure"),
-                format!(
-                    "CREATE PROCEDURE (LANGUAGE {language}) is not supported in DSQL. Only LANGUAGE SQL and plpgsql are allowed."
-                ),
-                "Use LANGUAGE SQL or plpgsql, or implement in application layer.",
-                FixResult::Unfixable,
-            ));
-        }
-        UnparsedRoutine::Do(Some(language)) if !language.eq_ignore_ascii_case("plpgsql") => {
-            diagnostics.push(error(
-                LintRule::UnsupportedDoNonPlpgsql,
-                find_line(raw_sql, "do"),
-                format!(
-                    "DO (LANGUAGE {language}) is not supported in DSQL. Only LANGUAGE plpgsql is allowed."
-                ),
-                "Use LANGUAGE plpgsql or implement in application layer.",
-                FixResult::Unfixable,
-            ));
-        }
-        _ => {}
-    }
+fn missing_routine_language(statement: &str, raw_sql: &str) -> Diagnostic {
+    error(
+        LintRule::MissingRoutineLanguage,
+        find_line(raw_sql, &statement.to_ascii_lowercase()),
+        format!(
+            "{statement} with a quoted body needs a LANGUAGE clause. DSQL rejects it with \"no language specified\"."
+        ),
+        "Add LANGUAGE plpgsql or LANGUAGE sql.",
+        FixResult::Unfixable,
+    )
+}
+
+/// Report `EXCEPTION WHEN` handlers in a PL/pgSQL body. `RAISE EXCEPTION` is
+/// supported and not reported.
+fn check_plpgsql_body(body: &str, raw_sql: &str, diagnostics: &mut Vec<Diagnostic>) {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, body).tokenize_with_location() else {
+        return;
+    };
+    let tokens: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+    let handler = tokens.windows(2).enumerate().find(|(i, pair)| {
+        is_word(&pair[0].token, "exception")
+            && is_word(&pair[1].token, "when")
+            && !(*i > 0 && is_word(&tokens[i - 1].token, "raise"))
+    });
+    let Some((_, pair)) = handler else {
+        return;
+    };
+    let line = raw_sql
+        .find(body)
+        .map(|offset| raw_sql[..offset].matches('\n').count() + pair[0].span.start.line as usize)
+        .unwrap_or_else(|| find_line(raw_sql, "exception"));
+    diagnostics.push(error(
+        LintRule::UnsupportedPlpgsqlExceptionBlock,
+        line,
+        "PL/pgSQL EXCEPTION blocks are not supported in DSQL.",
+        "Remove the EXCEPTION ... WHEN handler and handle errors in the application. RAISE EXCEPTION is supported.",
+        FixResult::Unfixable,
+    ));
 }
 
 struct PrimaryKeyTarget {
@@ -2007,33 +2032,6 @@ mod tests {
     // needs raw SQL matching that only works at the single-statement level.
 
     #[test]
-    fn plpgsql_function_not_flagged() {
-        let sql = "CREATE FUNCTION inc(v INT) RETURNS INT AS $$ BEGIN RETURN v+1; END; $$ LANGUAGE plpgsql;";
-        let diags = parse_and_check(sql);
-        assert!(diags.is_empty(), "plpgsql function was flagged: {diags:?}");
-    }
-
-    #[test]
-    fn non_sql_language_detected_and_includes_language_name() {
-        for (sql, language) in [
-            (
-                "CREATE FUNCTION inc(v INT) RETURNS INT AS $$ return $_[0] + 1; $$ LANGUAGE plperl;",
-                "LANGUAGE plperl",
-            ),
-            (
-                "CREATE FUNCTION inc(v INT) RETURNS INT AS 'lib', 'inc' LANGUAGE c;",
-                "LANGUAGE c",
-            ),
-        ] {
-            let diags = parse_and_check(sql);
-            assert!(
-                diags.iter().any(|d| d.message.contains(language)),
-                "{sql}: {diags:?}"
-            );
-        }
-    }
-
-    #[test]
     fn sql_function_not_flagged() {
         let sql =
             "CREATE FUNCTION add(a INT, b INT) RETURNS INT AS $$ SELECT a + b; $$ LANGUAGE SQL;";
@@ -2042,12 +2040,15 @@ mod tests {
     }
 
     #[test]
-    fn function_without_language_not_flagged() {
+    fn function_with_quoted_body_and_no_language_flagged() {
+        // DSQL rejects this with "no language specified".
         let sql = "CREATE FUNCTION add(INTEGER, INTEGER) RETURNS INTEGER AS 'select $1 + $2;'";
         let diags = parse_and_check(sql);
         assert!(
-            !diags.iter().any(|d| d.message.contains("FUNCTION")),
-            "Function without LANGUAGE clause should default to SQL and not be flagged: {diags:?}"
+            diags
+                .iter()
+                .any(|d| d.rule == LintRule::MissingRoutineLanguage),
+            "{diags:?}"
         );
     }
 

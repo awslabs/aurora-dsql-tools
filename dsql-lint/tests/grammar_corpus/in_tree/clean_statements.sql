@@ -266,6 +266,9 @@ ALTER SEQUENCE _clean_seq RENAME TO _clean_seq_renamed;
 -- label: create-function-plpgsql
 CREATE FUNCTION _clean_plpgsql_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
 
+-- label: select-plpgsql-function
+SELECT _clean_plpgsql_fn();
+
 -- label: create-procedure-plpgsql
 CREATE PROCEDURE _clean_plpgsql_proc() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$;
 
@@ -277,4 +280,10 @@ CREATE PROCEDURE _clean_sql_proc() LANGUAGE sql AS $$ SELECT 1 $$;
 
 -- label: do-block
 DO $$ BEGIN NULL; END $$;
+
+-- label: do-block-language-plpgsql
+DO LANGUAGE plpgsql $$ BEGIN NULL; END $$;
+
+-- label: do-block-raise-exception
+DO $$ BEGIN IF false THEN RAISE EXCEPTION 'unreachable'; END IF; END $$;
 

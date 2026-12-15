@@ -8,7 +8,6 @@ use sqlparser::{
 };
 
 use crate::rules;
-use crate::rules::errors::UnparsedRoutine;
 
 /// Indicates whether a rule was able to automatically fix the issue it detected.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +100,8 @@ pub enum LintRule {
     UnsupportedCreateFunctionNonSql,
     UnsupportedCreateProcedure,
     UnsupportedDoNonPlpgsql,
+    MissingRoutineLanguage,
+    UnsupportedPlpgsqlExceptionBlock,
     UnsupportedCreateDatabase,
     UnsupportedCreatePolicy,
     UnsupportedSavepoint,
@@ -294,6 +295,7 @@ fn is_ddl(stmt: &Statement) -> bool {
             | Statement::CreateUser(_)
             | Statement::CreateDomain(_)
             | Statement::CreateProcedure { .. }
+            | Statement::CreatePostgresProcedure(_)
             | Statement::CreateTrigger(_)
             | Statement::CreateExtension(_)
             | Statement::CreateSchema { .. }
@@ -404,12 +406,6 @@ fn check_ddl_transactions(stmts: &[(usize, String)], diagnostics: &mut Vec<Diagn
         let parsed = match Parser::parse_sql(&dialect, stmt_text.trim()) {
             Ok(p) => p,
             Err(e) => {
-                if let Some(routine) = rules::errors::scan_unparsed_routine(stmt_text) {
-                    if in_txn && matches!(routine, UnparsedRoutine::CreateProcedure(_)) {
-                        ddl_count += 1;
-                    }
-                    continue;
-                }
                 if in_txn {
                     diagnostics.push(Diagnostic {
                         rule: LintRule::ParseError,
@@ -498,12 +494,6 @@ fn fix_ddl_transactions(parts: &mut Vec<(usize, String)>, diagnostics: &mut Vec<
             let p = match Parser::parse_sql(&dialect, text.trim()) {
                 Ok(p) => p,
                 Err(e) => {
-                    if let Some(routine) = rules::errors::scan_unparsed_routine(text) {
-                        if matches!(routine, UnparsedRoutine::CreateProcedure(_)) {
-                            ddl_indices.push(j);
-                        }
-                        continue;
-                    }
                     diagnostics.push(Diagnostic {
                         rule: LintRule::ParseError,
                         line: *line,
@@ -652,35 +642,33 @@ pub fn lint_sql(sql: &str) -> Vec<Diagnostic> {
             continue;
         }
 
-        let mut stmt_diags = Vec::new();
-        match Parser::parse_sql(&dialect, stmt_text) {
-            Ok(mut parsed) => {
-                for stmt in &mut parsed {
-                    rules::check_statement(stmt, stmt_text, &mut stmt_diags);
-                }
-            }
+        let mut parsed = match Parser::parse_sql(&dialect, stmt_text) {
+            Ok(p) => p,
             Err(e) => {
-                if !rules::check_unparsed_statement(stmt_text, &mut stmt_diags) {
-                    diagnostics.push(Diagnostic {
-                        rule: LintRule::ParseError,
-                        line: *line_num,
-                        statement: stmt_text.to_string(),
-                        message: format!("Failed to parse SQL: {e}"),
-                        suggestion: "Fix the SQL syntax and try again.".to_string(),
-                        fix_result: FixResult::Unfixable,
-                    });
-                    continue;
-                }
+                diagnostics.push(Diagnostic {
+                    rule: LintRule::ParseError,
+                    line: *line_num,
+                    statement: stmt_text.to_string(),
+                    message: format!("Failed to parse SQL: {e}"),
+                    suggestion: "Fix the SQL syntax and try again.".to_string(),
+                    fix_result: FixResult::Unfixable,
+                });
+                continue;
             }
-        }
+        };
 
-        // Rules report line numbers relative to their statement;
-        // translate to absolute line numbers in the original input.
-        for d in &mut stmt_diags {
-            d.line = line_num + d.line - 1;
-            d.statement = stmt_text.to_string();
+        for stmt in &mut parsed {
+            let mut stmt_diags = Vec::new();
+            rules::check_statement(stmt, stmt_text, &mut stmt_diags);
+
+            // Rules report line numbers relative to their statement;
+            // translate to absolute line numbers in the original input.
+            for d in &mut stmt_diags {
+                d.line = line_num + d.line - 1;
+                d.statement = stmt_text.to_string();
+            }
+            diagnostics.extend(stmt_diags);
         }
-        diagnostics.extend(stmt_diags);
     }
 
     check_ddl_transactions(&stmts, &mut diagnostics);
@@ -743,15 +731,6 @@ pub(crate) fn fix_statements(mut stmts: Vec<(usize, String)>) -> FixOutput {
             Ok(p) => p,
             Err(e) => {
                 fixed_parts.push((*line_num, stmt_text.trim_end_matches(';').to_string()));
-                let mut stmt_diags = Vec::new();
-                if rules::check_unparsed_statement(stmt_text, &mut stmt_diags) {
-                    for d in &mut stmt_diags {
-                        d.line = line_num + d.line - 1;
-                        d.statement = stmt_text.to_string();
-                    }
-                    all_diagnostics.extend(stmt_diags);
-                    continue;
-                }
                 all_diagnostics.push(Diagnostic {
                     rule: LintRule::ParseError,
                     line: *line_num,

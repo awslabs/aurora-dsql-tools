@@ -1514,67 +1514,8 @@ fn statistics_view_and_sequence_restrictions_rejected_by_cluster() {
 // ═══════════════════════════════════════════════════════════════════════
 // 12. PL/PGSQL ROUTINES AND DO BLOCKS
 // ═══════════════════════════════════════════════════════════════════════
-// Each statement runs in order, so CALL finds the procedure created before it.
 // Rejected cases name the server error, so an unrelated failure does not
-// satisfy them.
-
-#[test]
-fn plpgsql_routines_accepted_by_cluster() {
-    let cx = ClusterScope::new("plpgsql_accepted");
-    let cases: &[(&str, &str, &str)] = &[
-        (
-            "create-function",
-            "CREATE FUNCTION _clust_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
-            "DROP FUNCTION IF EXISTS _clust_fn();",
-        ),
-        (
-            "call-function-in-select",
-            "SELECT _clust_fn();",
-            "",
-        ),
-        (
-            "create-procedure",
-            "CREATE PROCEDURE _clust_proc() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
-            "DROP PROCEDURE IF EXISTS _clust_proc();",
-        ),
-        ("call-procedure", "CALL _clust_proc();", ""),
-        (
-            "do-block",
-            "DO $$ BEGIN NULL; END $$;",
-            "",
-        ),
-        (
-            "do-block-language-plpgsql",
-            "DO LANGUAGE plpgsql $$ BEGIN NULL; END $$;",
-            "",
-        ),
-    ];
-
-    let mut failures = Vec::new();
-    for (label, sql, _) in cases {
-        let diags = lint_sql(sql);
-        if !diags.is_empty() {
-            failures.push(format!(
-                "[{label}] expected no diagnostics\n  SQL: {sql}\n  Got: {diags:?}"
-            ));
-            continue;
-        }
-        if let Err(err) = cx.exec(sql) {
-            failures.push(format!(
-                "[{label}] expected DSQL to accept statement\n  SQL: {sql}\n  Error: {err}"
-            ));
-        }
-    }
-    for (_, _, cleanup) in cases {
-        run_cleanup_stmts(&cx, cleanup);
-    }
-
-    assert!(
-        failures.is_empty(),
-        "PL/pgSQL acceptance failures:\n\n{}",
-        failures.join("\n\n")
-    );
-}
+// satisfy them. Accepted routines are CLEAN_STATEMENTS rows.
 
 #[test]
 fn non_plpgsql_routines_rejected_by_cluster() {

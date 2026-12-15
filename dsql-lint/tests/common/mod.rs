@@ -581,6 +581,12 @@ pub const CLEAN_STATEMENTS: &[(&str, &str, &str, &str)] = &[
         "create-function-plpgsql",
         "CREATE FUNCTION _clean_plpgsql_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
         "",
+        "",
+    ),
+    (
+        "select-plpgsql-function",
+        "SELECT _clean_plpgsql_fn();",
+        "",
         "DROP FUNCTION IF EXISTS _clean_plpgsql_fn();",
     ),
     (
@@ -602,6 +608,18 @@ pub const CLEAN_STATEMENTS: &[(&str, &str, &str, &str)] = &[
         "DROP PROCEDURE IF EXISTS _clean_sql_proc();",
     ),
     ("do-block", "DO $$ BEGIN NULL; END $$;", "", ""),
+    (
+        "do-block-language-plpgsql",
+        "DO LANGUAGE plpgsql $$ BEGIN NULL; END $$;",
+        "",
+        "",
+    ),
+    (
+        "do-block-raise-exception",
+        "DO $$ BEGIN IF false THEN RAISE EXCEPTION 'unreachable'; END IF; END $$;",
+        "",
+        "",
+    ),
 ];
 
 /// Valid SQL that must NOT trigger specific rule diagnostics. Each row is
@@ -874,6 +892,14 @@ pub const ADDITIONAL_ERROR_CASES: &[(&str, &str)] = &[
     (
         "DO LANGUAGE plperl $$ return; $$;",
         "LANGUAGE plperl",
+    ),
+    (
+        "DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN NULL; END $$;",
+        "EXCEPTION blocks",
+    ),
+    (
+        "CREATE PROCEDURE p() AS $$ BEGIN NULL; END $$;",
+        "LANGUAGE clause",
     ),
 ];
 
@@ -1220,6 +1246,16 @@ pub fn fixture_for_rule(rule: LintRule) -> Option<RuleFixture> {
         LintRule::UnsupportedDoNonPlpgsql => {
             fix("DO LANGUAGE plperl $$ return; $$;", "LANGUAGE plperl")
         }
+        LintRule::MissingRoutineLanguage => fix_with(
+            "CREATE PROCEDURE _rej_nolang() AS $$ BEGIN NULL; END $$;",
+            "LANGUAGE clause",
+            "",
+            "DROP PROCEDURE IF EXISTS _rej_nolang();",
+        ),
+        LintRule::UnsupportedPlpgsqlExceptionBlock => fix(
+            "DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN NULL; END $$;",
+            "EXCEPTION blocks",
+        ),
         LintRule::UnsupportedCreateDatabase => fix("CREATE DATABASE _rej_db;", "DATABASE"),
         LintRule::UnsupportedCreatePolicy => fix(
             "CREATE POLICY _rej_pol ON _clust_base USING (true);",
