@@ -47,3 +47,9 @@ required-features = ["serde"]
 name = "grammar-diff"
 path = "src/bin/grammar_diff.rs"
 required-features = ["grammar-diff"]
+
+# TEMPORARY: build against the parser PR until sqlparser-dsql 0.62.13 is on
+# crates.io (amaksimo/datafusion-sqlparser-rs#10). Remove this section and
+# refresh Cargo.lock before merging.
+[patch.crates-io]
+sqlparser-dsql = { git = "https://github.com/spencercorwin/datafusion-sqlparser-rs", rev = "1eff3c909f81fbc053b2129143d39e5884126f5f" }
