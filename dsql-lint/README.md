@@ -89,6 +89,14 @@ comments, domains, and table or index changes. Separate autocommit statements
 are valid; if a migration runner wraps a file in a transaction, include that
 transaction boundary in the SQL being linted.
 
+`SAVEPOINT`, `RELEASE [SAVEPOINT]`, and `ROLLBACK TO [SAVEPOINT]` are
+supported inside explicit transactions. Statements undone by
+`ROLLBACK TO SAVEPOINT` no longer count toward the transaction checks, so a
+rolled-back DDL statement doesn't conflict with later DML. Released savepoints
+keep their statements' effects, and those statements still count. `--fix`
+doesn't split a transaction that uses savepoints, because savepoints exist only
+within their transaction; such a transaction is reported for a manual change.
+
 Use `BEGIN ISOLATION LEVEL REPEATABLE READ` or
 `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`
 to specify isolation. Aurora DSQL rejects assignments to

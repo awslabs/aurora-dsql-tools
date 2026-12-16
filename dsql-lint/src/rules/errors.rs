@@ -1195,41 +1195,6 @@ fn check_unsupported_statements(
             ));
         }
 
-        // SAVEPOINT
-        Statement::Savepoint { .. } => {
-            diagnostics.push(error(
-                LintRule::UnsupportedSavepoint,
-                find_line(raw_sql, "savepoint"),
-                "SAVEPOINT is not supported in DSQL.",
-                "Restructure logic to use separate transactions instead of partial rollbacks.",
-                FixResult::Unfixable,
-            ));
-        }
-
-        // RELEASE SAVEPOINT
-        Statement::ReleaseSavepoint { .. } => {
-            diagnostics.push(error(
-                LintRule::UnsupportedReleaseSavepoint,
-                find_line(raw_sql, "release savepoint"),
-                "RELEASE SAVEPOINT is not supported in DSQL.",
-                "Restructure logic to use separate transactions instead of partial rollbacks.",
-                FixResult::Unfixable,
-            ));
-        }
-
-        // ROLLBACK TO SAVEPOINT
-        Statement::Rollback {
-            savepoint: Some(_), ..
-        } => {
-            diagnostics.push(error(
-                LintRule::UnsupportedRollbackToSavepoint,
-                find_line(raw_sql, "savepoint"),
-                "ROLLBACK TO SAVEPOINT is not supported in DSQL.",
-                "Restructure logic to use separate transactions instead of partial rollbacks.",
-                FixResult::Unfixable,
-            ));
-        }
-
         // DECLARE CURSOR
         Statement::Declare { stmts } => {
             for d in stmts {

@@ -1160,6 +1160,76 @@ fn savepoint_inside_mixed_txn_still_flagged_at_commit() {
 }
 
 #[test]
+fn fix_savepoint_txn_is_verbatim() {
+    let sql = "BEGIN;\nINSERT INTO t VALUES (1);\nSAVEPOINT sp1;\nINSERT INTO t VALUES (2);\nROLLBACK TO SAVEPOINT sp1;\nSAVEPOINT sp2;\nINSERT INTO t VALUES (3);\nRELEASE SAVEPOINT sp2;\nCOMMIT;";
+    let result = fix_sql(sql);
+    assert!(
+        result.diagnostics.is_empty(),
+        "savepoint txn should produce no diagnostics: {:?}",
+        result.diagnostics
+    );
+    for stmt in [
+        "SAVEPOINT sp1",
+        "ROLLBACK TO SAVEPOINT sp1",
+        "SAVEPOINT sp2",
+        "RELEASE SAVEPOINT sp2",
+    ] {
+        assert!(
+            result.sql.contains(stmt),
+            "fix must keep {stmt:?}, got: {}",
+            result.sql
+        );
+    }
+    assert_eq!(result.sql.matches("BEGIN").count(), 1, "{}", result.sql);
+}
+
+#[test]
+fn fix_does_not_split_txn_with_rolled_back_ddl() {
+    let sql = "BEGIN;\nSAVEPOINT before_ddl;\nCREATE TABLE t2 (id INT PRIMARY KEY);\nROLLBACK TO SAVEPOINT before_ddl;\nINSERT INTO t VALUES (3);\nCOMMIT;";
+    let result = fix_sql(sql);
+    assert!(
+        result.diagnostics.is_empty(),
+        "rolled-back DDL should not need a split: {:?}",
+        result.diagnostics
+    );
+    assert_eq!(result.sql.matches("BEGIN").count(), 1, "{}", result.sql);
+}
+
+#[test]
+fn fix_leaves_violating_savepoint_txn_unsplit() {
+    // Savepoints are transaction-scoped: splitting would orphan them.
+    let cases = [
+        "BEGIN;\nCREATE TABLE z (id INT);\nSAVEPOINT sp;\nINSERT INTO z VALUES (1);\nRELEASE SAVEPOINT sp;\nCOMMIT;",
+        // ROLLBACK TO must not end the scan of the transaction block
+        "BEGIN;\nSAVEPOINT sp;\nROLLBACK TO sp;\nCREATE TABLE z (id INT);\nINSERT INTO z VALUES (1);\nCOMMIT;",
+    ];
+    for sql in cases {
+        let result = fix_sql(sql);
+        let mixed: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule == LintRule::MixedDdlDmlTransaction)
+            .collect();
+        assert_eq!(mixed.len(), 1, "{sql:?}: {:?}", result.diagnostics);
+        assert_eq!(mixed[0].fix_result, FixResult::Unfixable, "{sql:?}");
+        assert_eq!(result.sql.matches("BEGIN").count(), 1, "{}", result.sql);
+        assert_eq!(result.sql.matches("COMMIT").count(), 1, "{}", result.sql);
+        assert!(result.sql.contains("SAVEPOINT sp"), "{}", result.sql);
+    }
+
+    let sql = "BEGIN;\nCREATE TABLE a (id INT);\nSAVEPOINT sp;\nCREATE TABLE b (id INT);\nCOMMIT;";
+    let result = fix_sql(sql);
+    assert!(
+        result.diagnostics.iter().any(
+            |d| d.rule == LintRule::MultiDdlTransaction && d.fix_result == FixResult::Unfixable
+        ),
+        "{:?}",
+        result.diagnostics
+    );
+    assert_eq!(result.sql.matches("BEGIN").count(), 1, "{}", result.sql);
+}
+
+#[test]
 fn two_transactions_only_mixed_one_flagged() {
     let sql = "BEGIN;\nINSERT INTO existing VALUES (1);\nCOMMIT;\n\
                BEGIN;\nCREATE TABLE z (id INT);\nINSERT INTO z VALUES (1);\nCOMMIT;";

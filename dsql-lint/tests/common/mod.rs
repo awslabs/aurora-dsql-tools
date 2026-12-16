@@ -657,8 +657,16 @@ pub const FALSE_POSITIVE_CASES: &[(&str, &str)] = &[
     ),
     // CACHE 65537 is also valid
     ("CREATE SEQUENCE s CACHE 65537;", "CACHE value"),
-    // Plain ROLLBACK should not trigger ROLLBACK TO SAVEPOINT rule
+    // SAVEPOINT, RELEASE SAVEPOINT, and ROLLBACK TO SAVEPOINT are supported
+    // in DSQL, including the forms without the optional SAVEPOINT keyword
     ("ROLLBACK;", "SAVEPOINT"),
+    ("SAVEPOINT sp1;", "SAVEPOINT"),
+    ("RELEASE SAVEPOINT sp1;", "SAVEPOINT"),
+    ("RELEASE sp1;", "SAVEPOINT"),
+    ("ROLLBACK TO SAVEPOINT sp1;", "SAVEPOINT"),
+    ("ROLLBACK TO sp1;", "SAVEPOINT"),
+    ("ROLLBACK WORK TO SAVEPOINT sp1;", "SAVEPOINT"),
+    ("ROLLBACK TRANSACTION TO sp1;", "SAVEPOINT"),
     // Plain ALTER TABLE ADD COLUMN should not trigger RLS or REPLICA IDENTITY rules
     ("ALTER TABLE t ADD COLUMN x TEXT;", "ROW LEVEL SECURITY"),
     ("ALTER TABLE t ADD COLUMN x TEXT;", "REPLICA IDENTITY"),
@@ -1185,13 +1193,6 @@ pub fn fixture_for_rule(rule: LintRule) -> Option<RuleFixture> {
             "CREATE POLICY _rej_pol ON _clust_base USING (true);",
             "POLICY",
         ),
-        LintRule::UnsupportedSavepoint => fix("SAVEPOINT sp1;", "SAVEPOINT"),
-        LintRule::UnsupportedReleaseSavepoint => {
-            fix("RELEASE SAVEPOINT sp1;", "RELEASE SAVEPOINT")
-        }
-        LintRule::UnsupportedRollbackToSavepoint => {
-            fix("ROLLBACK TO SAVEPOINT sp1;", "ROLLBACK TO SAVEPOINT")
-        }
         LintRule::UnsupportedDeclareCursor => {
             fix("DECLARE _rej_cur CURSOR FOR SELECT 1;", "CURSOR")
         }
@@ -1358,6 +1359,26 @@ pub const CLEAN_MULTI_STATEMENT_CASES: &[(&str, &str, &str)] = &[
         "separate-single-ddl-txns",
         "BEGIN;\nCREATE TABLE _clust_txn_g (id INT);\nCOMMIT;\nBEGIN;\nCREATE TABLE _clust_txn_h (id INT);\nCOMMIT;",
         "DROP TABLE IF EXISTS _clust_txn_g; DROP TABLE IF EXISTS _clust_txn_h;",
+    ),
+    (
+        "savepoint-release",
+        "CREATE TABLE _clust_txn_sp (id INT);\nBEGIN;\nINSERT INTO _clust_txn_sp VALUES (1);\nSAVEPOINT sp1;\nINSERT INTO _clust_txn_sp VALUES (2);\nRELEASE SAVEPOINT sp1;\nCOMMIT;",
+        "DROP TABLE IF EXISTS _clust_txn_sp;",
+    ),
+    (
+        "savepoint-rollback-to",
+        "CREATE TABLE _clust_txn_sp2 (id INT);\nBEGIN;\nINSERT INTO _clust_txn_sp2 VALUES (1);\nSAVEPOINT sp1;\nINSERT INTO _clust_txn_sp2 VALUES (2);\nROLLBACK TO SAVEPOINT sp1;\nINSERT INTO _clust_txn_sp2 VALUES (3);\nCOMMIT;",
+        "DROP TABLE IF EXISTS _clust_txn_sp2;",
+    ),
+    (
+        "savepoint-optional-keyword-forms",
+        "BEGIN;\nSAVEPOINT sp1;\nSAVEPOINT sp2;\nROLLBACK WORK TO sp2;\nRELEASE sp2;\nROLLBACK TRANSACTION TO SAVEPOINT sp1;\nRELEASE SAVEPOINT sp1;\nCOMMIT;",
+        "",
+    ),
+    (
+        "savepoint-ddl-rolled-back-then-dml",
+        "CREATE TABLE _clust_txn_sp3 (id INT);\nBEGIN;\nSAVEPOINT before_ddl;\nCREATE TABLE _clust_txn_sp4 (id INT PRIMARY KEY);\nROLLBACK TO SAVEPOINT before_ddl;\nINSERT INTO _clust_txn_sp3 VALUES (3);\nCOMMIT;",
+        "DROP TABLE IF EXISTS _clust_txn_sp3; DROP TABLE IF EXISTS _clust_txn_sp4;",
     ),
 ];
 

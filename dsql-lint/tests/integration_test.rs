@@ -243,20 +243,6 @@ const ERROR_CASES: &[(&str, &str, &str)] = &[
         "CREATE POLICY p ON t USING (true);",
         "CREATE POLICY",
     ),
-    // SAVEPOINT
-    ("savepoint", "SAVEPOINT sp1;", "SAVEPOINT"),
-    // RELEASE SAVEPOINT
-    (
-        "release-savepoint",
-        "RELEASE SAVEPOINT sp1;",
-        "RELEASE SAVEPOINT",
-    ),
-    // ROLLBACK TO SAVEPOINT
-    (
-        "rollback-to-savepoint",
-        "ROLLBACK TO SAVEPOINT sp1;",
-        "ROLLBACK TO SAVEPOINT",
-    ),
     // DECLARE CURSOR
     ("declare-cursor", "DECLARE c CURSOR FOR SELECT 1;", "CURSOR"),
     // CREATE TYPE
@@ -1101,6 +1087,109 @@ fn malformed_session_characteristics_are_not_normalized() {
     }
 }
 
+/// SAVEPOINT, RELEASE SAVEPOINT, and ROLLBACK TO SAVEPOINT are supported in
+/// DSQL, in every syntax form, on their own and inside a transaction block.
+#[test]
+fn savepoint_statements_lint_clean() {
+    let forms = [
+        "SAVEPOINT sp1;",
+        "RELEASE SAVEPOINT sp1;",
+        "RELEASE sp1;",
+        "ROLLBACK TO SAVEPOINT sp1;",
+        "ROLLBACK TO sp1;",
+        "ROLLBACK WORK TO SAVEPOINT sp1;",
+        "ROLLBACK TRANSACTION TO sp1;",
+        "savepoint \"Mixed Case\";",
+    ];
+    for sql in forms {
+        let diags = lint_sql(sql);
+        assert!(diags.is_empty(), "{sql} should lint clean, got: {diags:?}");
+    }
+
+    let txns = [
+        "BEGIN;\nINSERT INTO t VALUES (1);\nSAVEPOINT sp1;\nINSERT INTO t VALUES (2);\nROLLBACK TO SAVEPOINT sp1;\nINSERT INTO t VALUES (3);\nCOMMIT;",
+        "BEGIN;\nINSERT INTO t VALUES (3);\nSAVEPOINT sp1;\nINSERT INTO t VALUES (4);\nRELEASE SAVEPOINT sp1;\nCOMMIT;",
+        "BEGIN;\nSAVEPOINT sp1;\nSAVEPOINT sp2;\nROLLBACK TO sp2;\nRELEASE sp1;\nCOMMIT;",
+        "BEGIN;\nCREATE TABLE t2 (id INT);\nSAVEPOINT sp1;\nCOMMIT;",
+    ];
+    for sql in txns {
+        let diags = lint_sql(sql);
+        assert!(
+            diags.is_empty(),
+            "{sql:?} should lint clean, got: {diags:?}"
+        );
+        let fixed = fix_sql(sql);
+        assert!(
+            fixed.diagnostics.is_empty(),
+            "{sql:?} should fix clean, got: {:?}",
+            fixed.diagnostics
+        );
+    }
+}
+
+/// Statements undone by ROLLBACK TO SAVEPOINT no longer count toward DSQL's
+/// transaction constraints.
+#[test]
+fn rolled_back_statements_do_not_count_toward_txn_limits() {
+    let clean = [
+        // DDL undone, then DML
+        "BEGIN;\nSAVEPOINT before_ddl;\nCREATE TABLE t2 (id INT PRIMARY KEY);\nROLLBACK TO SAVEPOINT before_ddl;\nINSERT INTO t VALUES (3);\nCOMMIT;",
+        // DML undone, then DDL
+        "BEGIN;\nSAVEPOINT sp;\nINSERT INTO t VALUES (1);\nROLLBACK TO sp;\nCREATE TABLE t2 (id INT);\nCOMMIT;",
+        // Second DDL undone
+        "BEGIN;\nCREATE TABLE a (id INT);\nSAVEPOINT sp;\nCREATE TABLE b (id INT);\nROLLBACK TO SAVEPOINT sp;\nCOMMIT;",
+        // Rolling back to an earlier savepoint undoes everything after it,
+        // including statements under later savepoints
+        "BEGIN;\nSAVEPOINT a;\nCREATE TABLE x (id INT);\nSAVEPOINT b;\nCREATE TABLE y (id INT);\nROLLBACK TO a;\nINSERT INTO t VALUES (1);\nCOMMIT;",
+        // The savepoint survives ROLLBACK TO and can be rolled back to again
+        "BEGIN;\nSAVEPOINT a;\nCREATE TABLE x (id INT);\nROLLBACK TO a;\nINSERT INTO t VALUES (1);\nROLLBACK TO a;\nCREATE TABLE y (id INT);\nCOMMIT;",
+        // Unquoted savepoint names are case-insensitive
+        "BEGIN;\nSAVEPOINT SP;\nCREATE TABLE x (id INT);\nROLLBACK TO sp;\nINSERT INTO t VALUES (1);\nCOMMIT;",
+    ];
+    for sql in clean {
+        let diags = lint_sql(sql);
+        assert!(
+            diags.is_empty(),
+            "{sql:?} should lint clean, got: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn savepoints_do_not_hide_txn_violations() {
+    let mixed = [
+        // ROLLBACK TO leaves the transaction open; later statements count
+        "BEGIN;\nSAVEPOINT sp;\nROLLBACK TO SAVEPOINT sp;\nCREATE TABLE z (id INT);\nINSERT INTO z VALUES (1);\nCOMMIT;",
+        // RELEASE keeps the effects of the released statements
+        "BEGIN;\nSAVEPOINT sp;\nCREATE TABLE z (id INT);\nRELEASE SAVEPOINT sp;\nINSERT INTO z VALUES (1);\nCOMMIT;",
+        // DDL before the savepoint is not undone
+        "BEGIN;\nCREATE TABLE z (id INT);\nSAVEPOINT sp;\nINSERT INTO z VALUES (1);\nRELEASE sp;\nCOMMIT;",
+        // A released savepoint is gone; ROLLBACK TO it undoes nothing
+        "BEGIN;\nSAVEPOINT sp;\nCREATE TABLE z (id INT);\nRELEASE sp;\nROLLBACK TO sp;\nINSERT INTO z VALUES (1);\nCOMMIT;",
+        // Quoted savepoint names are case-sensitive
+        "BEGIN;\nSAVEPOINT \"SP\";\nCREATE TABLE z (id INT);\nROLLBACK TO sp;\nINSERT INTO z VALUES (1);\nCOMMIT;",
+    ];
+    for sql in mixed {
+        let diags = lint_sql(sql);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.rule == LintRule::MixedDdlDmlTransaction),
+            "{sql:?} should emit MixedDdlDmlTransaction, got: {diags:?}"
+        );
+    }
+
+    let sql = "BEGIN;\nSAVEPOINT a;\nCREATE TABLE x (id INT);\nSAVEPOINT b;\nCREATE TABLE y (id INT);\nROLLBACK TO b;\nCREATE TABLE w (id INT);\nCOMMIT;";
+    let diags = lint_sql(sql);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.rule == LintRule::MultiDdlTransaction
+                && d.message.contains("2 DDL statements")),
+        "only the DDL after savepoint b is undone: {diags:?}"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // 7. FIXTURE-BASED TESTS
 // ═══════════════════════════════════════════════════════════════════════
@@ -1131,8 +1220,6 @@ fn fixture_sample_migration() {
         "ASYNC",
         "INHERITS",
         "TEMPORARY VIEW",
-        "SAVEPOINT",
-        "ROLLBACK TO SAVEPOINT",
         "CREATE DATABASE",
     ];
     for msg in expected {
@@ -1148,6 +1235,16 @@ fn fixture_sample_migration() {
             || d.message.contains("SELECT")
             || d.message.contains("DELETE")),
         "DML should not produce errors: {diags:#?}"
+    );
+
+    // The savepoint transaction in the fixture is valid
+    assert!(
+        !diags.iter().any(|d| d.message.contains("SAVEPOINT")
+            || matches!(
+                d.rule,
+                LintRule::MultiDdlTransaction | LintRule::MixedDdlDmlTransaction
+            )),
+        "savepoint transaction should not produce errors: {diags:#?}"
     );
 }
 
