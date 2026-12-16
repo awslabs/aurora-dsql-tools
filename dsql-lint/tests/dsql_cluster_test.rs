@@ -1510,3 +1510,66 @@ fn statistics_view_and_sequence_restrictions_rejected_by_cluster() {
         failures.join("\n\n")
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// 12. PL/PGSQL ROUTINES AND DO BLOCKS
+// ═══════════════════════════════════════════════════════════════════════
+// Rejected cases name the server error, so an unrelated failure does not
+// satisfy them. Accepted routines are CLEAN_STATEMENTS rows.
+
+#[test]
+fn non_plpgsql_routines_rejected_by_cluster() {
+    let cx = ClusterScope::new("plpgsql_rejected");
+    let cases: &[(&str, &str, LintRule, &str)] = &[
+        (
+            "function-plperl",
+            "CREATE FUNCTION _clust_fn_perl() RETURNS INT LANGUAGE plperl AS $$ return 1; $$;",
+            LintRule::UnsupportedCreateFunctionNonSql,
+            "CREATE FUNCTION with language plperl not supported",
+        ),
+        (
+            "function-c",
+            "CREATE FUNCTION _clust_fn_c() RETURNS INT LANGUAGE c AS 'x', 'y';",
+            LintRule::UnsupportedCreateFunctionNonSql,
+            "CREATE FUNCTION with language c not supported",
+        ),
+        (
+            "procedure-plperl",
+            "CREATE PROCEDURE _clust_proc_perl() LANGUAGE plperl AS $$ return; $$;",
+            LintRule::UnsupportedCreateProcedure,
+            "language \"plperl\" does not exist",
+        ),
+        (
+            "do-plperl",
+            "DO LANGUAGE plperl $$ return; $$;",
+            LintRule::UnsupportedDoNonPlpgsql,
+            "DO with language plperl not supported",
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, sql, rule, expected_error) in cases {
+        let diags = lint_sql(sql);
+        if !diags.iter().any(|d| d.rule == *rule) {
+            failures.push(format!(
+                "[{label}] expected `{rule:?}` diagnostic\n  SQL: {sql}\n  Got: {diags:?}"
+            ));
+            continue;
+        }
+        match cx.exec(sql) {
+            Ok(_) => failures.push(format!(
+                "[{label}] expected DSQL to reject statement, but it succeeded\n  SQL: {sql}"
+            )),
+            Err(err) if !err.contains(expected_error) => failures.push(format!(
+                "[{label}] DSQL rejected the statement with an unexpected error\n  SQL: {sql}\n  Expected: {expected_error}\n  Error: {err}"
+            )),
+            Err(_) => {}
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Non-PL/pgSQL routine rejection failures:\n\n{}",
+        failures.join("\n\n")
+    );
+}

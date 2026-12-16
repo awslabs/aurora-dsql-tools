@@ -577,6 +577,49 @@ pub const CLEAN_STATEMENTS: &[(&str, &str, &str, &str)] = &[
         "",
         "DROP SEQUENCE IF EXISTS _clean_seq_renamed;",
     ),
+    (
+        "create-function-plpgsql",
+        "CREATE FUNCTION _clean_plpgsql_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
+        "",
+        "",
+    ),
+    (
+        "select-plpgsql-function",
+        "SELECT _clean_plpgsql_fn();",
+        "",
+        "DROP FUNCTION IF EXISTS _clean_plpgsql_fn();",
+    ),
+    (
+        "create-procedure-plpgsql",
+        "CREATE PROCEDURE _clean_plpgsql_proc() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$;",
+        "",
+        "",
+    ),
+    (
+        "call-procedure",
+        "CALL _clean_plpgsql_proc();",
+        "",
+        "DROP PROCEDURE IF EXISTS _clean_plpgsql_proc();",
+    ),
+    (
+        "create-procedure-sql",
+        "CREATE PROCEDURE _clean_sql_proc() LANGUAGE sql AS $$ SELECT 1 $$;",
+        "",
+        "DROP PROCEDURE IF EXISTS _clean_sql_proc();",
+    ),
+    ("do-block", "DO $$ BEGIN NULL; END $$;", "", ""),
+    (
+        "do-block-language-plpgsql",
+        "DO LANGUAGE plpgsql $$ BEGIN NULL; END $$;",
+        "",
+        "",
+    ),
+    (
+        "do-block-raise-exception",
+        "DO $$ BEGIN IF false THEN RAISE EXCEPTION 'unreachable'; END IF; END $$;",
+        "",
+        "",
+    ),
 ];
 
 /// Valid SQL that must NOT trigger specific rule diagnostics. Each row is
@@ -837,6 +880,26 @@ pub const ADDITIONAL_ERROR_CASES: &[(&str, &str)] = &[
     (
         "BEGIN;\nDROP STATISTICS s;\nINSERT INTO t VALUES (1);\nCOMMIT;",
         "DDL and DML",
+    ),
+    (
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE plperl AS $$ return 1; $$;",
+        "LANGUAGE plperl",
+    ),
+    (
+        "CREATE PROCEDURE p() LANGUAGE c AS 'lib', 'p';",
+        "LANGUAGE c",
+    ),
+    (
+        "DO LANGUAGE plperl $$ return; $$;",
+        "LANGUAGE plperl",
+    ),
+    (
+        "DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN NULL; END $$;",
+        "EXCEPTION blocks",
+    ),
+    (
+        "CREATE PROCEDURE p() AS $$ BEGIN NULL; END $$;",
+        "LANGUAGE clause",
     ),
 ];
 
@@ -1169,8 +1232,8 @@ pub fn fixture_for_rule(rule: LintRule) -> Option<RuleFixture> {
             fix("CREATE EXTENSION IF NOT EXISTS pgcrypto;", "EXTENSION")
         }
         LintRule::UnsupportedCreateFunctionNonSql => fix_with(
-            "CREATE FUNCTION _rej_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
-            "LANGUAGE SQL",
+            "CREATE FUNCTION _rej_fn() RETURNS INT LANGUAGE plperl AS $$ return 1; $$;",
+            "LANGUAGE plperl",
             "",
             "DROP FUNCTION IF EXISTS _rej_fn();",
         ),
@@ -1179,6 +1242,19 @@ pub fn fixture_for_rule(rule: LintRule) -> Option<RuleFixture> {
             "PROCEDURE",
             "",
             "DROP PROCEDURE IF EXISTS _rej_proc();",
+        ),
+        LintRule::UnsupportedDoNonPlpgsql => {
+            fix("DO LANGUAGE plperl $$ return; $$;", "LANGUAGE plperl")
+        }
+        LintRule::MissingRoutineLanguage => fix_with(
+            "CREATE PROCEDURE _rej_nolang() AS $$ BEGIN NULL; END $$;",
+            "LANGUAGE clause",
+            "",
+            "DROP PROCEDURE IF EXISTS _rej_nolang();",
+        ),
+        LintRule::UnsupportedPlpgsqlExceptionBlock => fix(
+            "DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN NULL; END $$;",
+            "EXCEPTION blocks",
         ),
         LintRule::UnsupportedCreateDatabase => fix("CREATE DATABASE _rej_db;", "DATABASE"),
         LintRule::UnsupportedCreatePolicy => fix(
@@ -1369,6 +1445,14 @@ pub const CATALOG_DDL_CASES: &[(&str, &str)] = &[
     ("alter-schema", "ALTER SCHEMA app OWNER TO admin;"),
     ("drop-domain", "DROP DOMAIN IF EXISTS status;"),
     ("drop-function", "DROP FUNCTION IF EXISTS app_fn();"),
+    (
+        "create-function-plpgsql",
+        "CREATE FUNCTION app_fn() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
+    ),
+    (
+        "create-procedure-plpgsql",
+        "CREATE PROCEDURE app_proc() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
+    ),
     ("comment", "COMMENT ON TABLE t IS 'schema comment';"),
     (
         "comment-routine",

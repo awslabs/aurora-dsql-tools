@@ -687,6 +687,165 @@ fn validated_supported_syntax_is_clean() {
 }
 
 #[test]
+fn plpgsql_routines_are_clean() {
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
+        "CREATE OR REPLACE FUNCTION s.f(a INT, b TEXT DEFAULT 'x') RETURNS INT AS $$ BEGIN RETURN a; END; $$ LANGUAGE PLPGSQL;",
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE \"plpgsql\" AS $$ BEGIN RETURN 1; END $$;",
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE 'plpgsql' AS $$ BEGIN RETURN 1; END $$;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
+        "CREATE OR REPLACE PROCEDURE s.p(a INT, language TEXT) LANGUAGE PLPGSQL AS $$ BEGIN INSERT INTO t VALUES (a); COMMIT; END $$;",
+        "CREATE PROCEDURE p() LANGUAGE \"plpgsql\" AS 'BEGIN NULL; END';",
+        "CREATE PROCEDURE p() AS $$ BEGIN NULL; END $$ LANGUAGE 'plpgsql';",
+        "CREATE PROCEDURE p() LANGUAGE sql AS $$ INSERT INTO t VALUES (1) $$;",
+        "DO $$ BEGIN NULL; END $$;",
+        "DO LANGUAGE plpgsql $$ BEGIN NULL; END $$;",
+        "do $$ BEGIN PERFORM 1; END $$ language PLPGSQL;",
+        "CALL p();",
+        "CALL s.p(1, 'x');",
+    ] {
+        let diags = lint_sql(sql);
+        assert!(
+            diags.is_empty(),
+            "plpgsql routine triggered diagnostics:\n  SQL: {sql}\n  Diagnostics: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn plpgsql_migration_lints_and_fixes_clean() {
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY);\n\
+               CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $$\n\
+               DECLARE n INT;\n\
+               BEGIN\n  SELECT count(*) INTO n FROM t;\n  RETURN n;\nEND\n$$;\n\
+               CREATE PROCEDURE p(v INT) LANGUAGE plpgsql AS $$\n\
+               BEGIN\n  INSERT INTO t VALUES (v);\n  COMMIT;\nEND\n$$;\n\
+               DO $$ BEGIN PERFORM f(); END $$;\n\
+               CALL p(1);\n";
+    let diags = lint_sql(sql);
+    assert!(diags.is_empty(), "{diags:?}");
+    let fixed = fix_sql(sql);
+    assert!(fixed.diagnostics.is_empty(), "{:?}", fixed.diagnostics);
+    assert!(fixed.sql.contains("COMMIT;\nEND\n$$"), "{}", fixed.sql);
+    assert!(lint_sql(&fixed.sql).is_empty(), "{}", fixed.sql);
+}
+
+#[test]
+fn unsupported_routine_languages_name_the_language() {
+    for (sql, rule, language) in [
+        (
+            "CREATE FUNCTION f() RETURNS INT LANGUAGE plperl AS $$ return 1; $$;",
+            LintRule::UnsupportedCreateFunctionNonSql,
+            "LANGUAGE plperl",
+        ),
+        (
+            "CREATE FUNCTION f() RETURNS INT LANGUAGE c AS 'lib', 'f';",
+            LintRule::UnsupportedCreateFunctionNonSql,
+            "LANGUAGE c",
+        ),
+        (
+            "CREATE PROCEDURE p() LANGUAGE C AS 'lib', 'p';",
+            LintRule::UnsupportedCreateProcedure,
+            "LANGUAGE C",
+        ),
+        (
+            "CREATE OR REPLACE PROCEDURE p(language TEXT) LANGUAGE plperl AS $$ return; $$;",
+            LintRule::UnsupportedCreateProcedure,
+            "LANGUAGE plperl",
+        ),
+        (
+            "DO LANGUAGE sql $$ SELECT 1 $$;",
+            LintRule::UnsupportedDoNonPlpgsql,
+            "LANGUAGE sql",
+        ),
+        (
+            "DO $$ return; $$ LANGUAGE 'plperl';",
+            LintRule::UnsupportedDoNonPlpgsql,
+            "LANGUAGE plperl",
+        ),
+    ] {
+        let diags = lint_sql(sql);
+        assert_eq!(diags.len(), 1, "{sql}: {diags:?}");
+        assert_eq!(diags[0].rule, rule, "{sql}: {diags:?}");
+        assert!(diags[0].message.contains(language), "{sql}: {diags:?}");
+    }
+    let diags = lint_sql("SELECT 1;\nCREATE OR REPLACE\n  PROCEDURE p() LANGUAGE c AS 'lib', 'p';");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].line, 3, "{diags:?}");
+}
+
+#[test]
+fn malformed_routines_are_parse_errors() {
+    for sql in [
+        "DO;",
+        "DO LANGUAGE plpgsql;",
+        "DO body;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql;",
+        "CREATE PROCEDURE p(a INT LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$ GARBAGE;",
+    ] {
+        let diags = lint_sql(sql);
+        assert!(
+            diags.iter().any(|d| d.rule == LintRule::ParseError),
+            "{sql}: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn routines_with_a_quoted_body_need_a_language() {
+    for sql in [
+        "CREATE PROCEDURE p() AS $$ BEGIN NULL; END $$;",
+        "CREATE FUNCTION f() RETURNS INT AS $$ SELECT 1 $$;",
+    ] {
+        let diags = lint_sql(sql);
+        assert_eq!(diags.len(), 1, "{sql}: {diags:?}");
+        assert_eq!(
+            diags[0].rule,
+            LintRule::MissingRoutineLanguage,
+            "{sql}: {diags:?}"
+        );
+    }
+    // A RETURN body is SQL without a LANGUAGE clause.
+    assert!(lint_sql("CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1;").is_empty());
+}
+
+#[test]
+fn plpgsql_exception_handlers_are_reported() {
+    for sql in [
+        "CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 0; END $$;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (1); EXCEPTION WHEN unique_violation THEN NULL; END $$;",
+        "DO $$ BEGIN PERFORM 1; exception when others then null; END $$;",
+        "DO LANGUAGE plpgsql $body$ BEGIN PERFORM 1; EXCEPTION\n  WHEN others THEN NULL; END $body$;",
+    ] {
+        let diags = lint_sql(sql);
+        assert_eq!(diags.len(), 1, "{sql}: {diags:?}");
+        assert_eq!(
+            diags[0].rule,
+            LintRule::UnsupportedPlpgsqlExceptionBlock,
+            "{sql}: {diags:?}"
+        );
+    }
+
+    for sql in [
+        "DO $$ BEGIN RAISE EXCEPTION 'bad id'; END $$;",
+        "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = 'P0001'; END $$;",
+        "DO $$ BEGIN RAISE NOTICE 'EXCEPTION WHEN others'; END $$;",
+        "DO $$ BEGIN -- EXCEPTION WHEN others\n NULL; END $$;",
+        "CREATE FUNCTION f() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'EXCEPTION WHEN' $$;",
+    ] {
+        let diags = lint_sql(sql);
+        assert!(diags.is_empty(), "{sql}: {diags:?}");
+    }
+
+    let diags = lint_sql(
+        "SELECT 1;\nCREATE PROCEDURE p() LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'x';\nEXCEPTION\n  WHEN others THEN NULL;\nEND\n$$;",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].line, 5, "{diags:?}");
+}
+
+#[test]
 fn validated_identity_alter_semantics() {
     for cache in [1, 65536] {
         let sql = format!(

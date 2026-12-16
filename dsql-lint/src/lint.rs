@@ -99,6 +99,9 @@ pub enum LintRule {
     UnsupportedCreateExtension,
     UnsupportedCreateFunctionNonSql,
     UnsupportedCreateProcedure,
+    UnsupportedDoNonPlpgsql,
+    MissingRoutineLanguage,
+    UnsupportedPlpgsqlExceptionBlock,
     UnsupportedCreateDatabase,
     UnsupportedCreatePolicy,
     UnsupportedSavepoint,
@@ -292,6 +295,7 @@ fn is_ddl(stmt: &Statement) -> bool {
             | Statement::CreateUser(_)
             | Statement::CreateDomain(_)
             | Statement::CreateProcedure { .. }
+            | Statement::CreatePostgresProcedure(_)
             | Statement::CreateTrigger(_)
             | Statement::CreateExtension(_)
             | Statement::CreateSchema { .. }

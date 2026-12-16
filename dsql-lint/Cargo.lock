@@ -137,7 +137,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "dsql-lint"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "clap",
  "earlgrey",
@@ -425,9 +425,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -444,9 +444,8 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "sqlparser-dsql"
-version = "0.62.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afbf631a54f00f3d6f14fe45d4d3a21c8669a1e73843c5d3095031d7dbbe095b"
+version = "0.62.13"
+source = "git+https://github.com/spencercorwin/datafusion-sqlparser-rs?rev=1eff3c909f81fbc053b2129143d39e5884126f5f#1eff3c909f81fbc053b2129143d39e5884126f5f"
 dependencies = [
  "log",
  "recursive",
@@ -456,8 +455,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6dd45d8fc1c79299bfbb7190e42ccbbdf6a5f52e4a6ad98d92357ea965bd289"
+source = "git+https://github.com/spencercorwin/datafusion-sqlparser-rs?rev=1eff3c909f81fbc053b2129143d39e5884126f5f#1eff3c909f81fbc053b2129143d39e5884126f5f"
 dependencies = [
  "proc-macro2",
  "quote",

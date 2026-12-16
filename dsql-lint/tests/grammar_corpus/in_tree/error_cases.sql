@@ -158,3 +158,18 @@ DROP STATISTICS s;
 INSERT INTO t VALUES (1);
 COMMIT;
 
+-- label: LANGUAGE plperl
+CREATE FUNCTION f() RETURNS INT LANGUAGE plperl AS $$ return 1; $$;
+
+-- label: LANGUAGE c
+CREATE PROCEDURE p() LANGUAGE c AS 'lib', 'p';
+
+-- label: LANGUAGE plperl
+DO LANGUAGE plperl $$ return; $$;
+
+-- label: EXCEPTION blocks
+DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN NULL; END $$;
+
+-- label: LANGUAGE clause
+CREATE PROCEDURE p() AS $$ BEGIN NULL; END $$;
+
