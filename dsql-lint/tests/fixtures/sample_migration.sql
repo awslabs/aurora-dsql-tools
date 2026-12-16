@@ -47,12 +47,6 @@ CREATE TABLE child_table (extra INT) INHERITS (tenants);
 -- CREATE TEMPORARY VIEW (error)
 CREATE TEMPORARY VIEW tv AS SELECT 1;
 
--- SAVEPOINT (error)
-SAVEPOINT sp1;
-
--- ROLLBACK TO SAVEPOINT (error)
-ROLLBACK TO SAVEPOINT sp1;
-
 -- CREATE DATABASE (error)
 CREATE DATABASE mydb;
 
@@ -60,3 +54,15 @@ CREATE DATABASE mydb;
 INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'Acme Corp');
 SELECT * FROM tenants WHERE name = 'Acme Corp';
 DELETE FROM events WHERE id = gen_random_uuid();
+
+-- SAVEPOINT, ROLLBACK TO SAVEPOINT, and RELEASE SAVEPOINT are supported in
+-- DSQL — should NOT produce an error
+BEGIN;
+INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'Initech');
+SAVEPOINT sp1;
+INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'Initrode');
+ROLLBACK TO SAVEPOINT sp1;
+SAVEPOINT sp2;
+INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'Globex');
+RELEASE SAVEPOINT sp2;
+COMMIT;

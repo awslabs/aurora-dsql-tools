@@ -1,7 +1,7 @@
 //! Core linting engine: parse SQL -> walk AST -> apply rules -> collect diagnostics.
 
 use sqlparser::{
-    ast::Statement,
+    ast::{Ident, Statement},
     dialect::{Dialect, PostgreSqlDialect},
     parser::Parser,
     tokenizer::{Token, Tokenizer},
@@ -101,9 +101,6 @@ pub enum LintRule {
     UnsupportedCreateProcedure,
     UnsupportedCreateDatabase,
     UnsupportedCreatePolicy,
-    UnsupportedSavepoint,
-    UnsupportedReleaseSavepoint,
-    UnsupportedRollbackToSavepoint,
     UnsupportedDeclareCursor,
     UnsupportedCreateType,
     UnsupportedCreateServer,
@@ -342,8 +339,92 @@ fn is_begin(stmt: &Statement) -> bool {
     matches!(stmt, Statement::StartTransaction { .. })
 }
 
+/// `COMMIT` or a whole-transaction `ROLLBACK`. `ROLLBACK TO [SAVEPOINT]`
+/// undoes part of the transaction and leaves it open, so it is not an end.
 fn is_txn_end(stmt: &Statement) -> bool {
-    matches!(stmt, Statement::Commit { .. } | Statement::Rollback { .. })
+    matches!(
+        stmt,
+        Statement::Commit { .. }
+            | Statement::Rollback {
+                savepoint: None,
+                ..
+            }
+    )
+}
+
+fn is_savepoint_stmt(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::Rollback {
+                savepoint: Some(_),
+                ..
+            }
+    )
+}
+
+/// PostgreSQL folds unquoted identifiers to lower case; quoted ones are exact.
+fn savepoint_key(name: &Ident) -> String {
+    if name.quote_style.is_some() {
+        name.value.clone()
+    } else {
+        name.value.to_lowercase()
+    }
+}
+
+/// DDL and DML counts for an open transaction, savepoint-aware.
+///
+/// Aurora DSQL stops counting statements toward its transaction constraints
+/// once `ROLLBACK TO SAVEPOINT` undoes them, so a rolled-back DDL statement no
+/// longer conflicts with later DML (and the reverse). `RELEASE SAVEPOINT`
+/// keeps the effects of the released statements, so their counts stay.
+#[derive(Default)]
+struct TxnCounts {
+    ddl: usize,
+    dml: usize,
+    /// Active savepoints, oldest first: (name, ddl, dml) at definition time.
+    savepoints: Vec<(String, usize, usize)>,
+}
+
+impl TxnCounts {
+    fn observe(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::Savepoint { name } => {
+                self.savepoints
+                    .push((savepoint_key(name), self.ddl, self.dml));
+            }
+            // Releases the most recent savepoint of that name and every
+            // savepoint defined after it. An unknown name is an error on the
+            // cluster; leave the counts alone.
+            Statement::ReleaseSavepoint { name } => {
+                if let Some(idx) = self.find(name) {
+                    self.savepoints.truncate(idx);
+                }
+            }
+            // Undoes everything after the savepoint, destroys the savepoints
+            // defined after it, and keeps the named savepoint.
+            Statement::Rollback {
+                savepoint: Some(name),
+                ..
+            } => {
+                if let Some(idx) = self.find(name) {
+                    let (_, ddl, dml) = self.savepoints[idx];
+                    self.ddl = ddl;
+                    self.dml = dml;
+                    self.savepoints.truncate(idx + 1);
+                }
+            }
+            _ if is_ddl(stmt) => self.ddl += 1,
+            _ if is_dml(stmt) => self.dml += 1,
+            _ => {}
+        }
+    }
+
+    fn find(&self, name: &Ident) -> Option<usize> {
+        let key = savepoint_key(name);
+        self.savepoints.iter().rposition(|(n, _, _)| *n == key)
+    }
 }
 
 fn is_commit(stmt: &Statement) -> bool {
@@ -395,8 +476,7 @@ fn check_ddl_transactions(stmts: &[(usize, String)], diagnostics: &mut Vec<Diagn
     let mut in_txn = false;
     let mut txn_begin_line: usize = 0;
     let mut txn_begin_text = String::new();
-    let mut ddl_count: usize = 0;
-    let mut dml_count: usize = 0;
+    let mut counts = TxnCounts::default();
 
     for (line_num, stmt_text) in stmts {
         let parsed = match Parser::parse_sql(&dialect, stmt_text.trim()) {
@@ -423,10 +503,10 @@ fn check_ddl_transactions(stmts: &[(usize, String)], diagnostics: &mut Vec<Diagn
                 in_txn = true;
                 txn_begin_line = *line_num;
                 txn_begin_text = stmt_text.to_string();
-                ddl_count = 0;
-                dml_count = 0;
+                counts = TxnCounts::default();
             } else if is_txn_end(stmt) {
                 if in_txn && is_commit(stmt) {
+                    let (ddl_count, dml_count) = (counts.ddl, counts.dml);
                     if ddl_count > 1 {
                         diagnostics.push(multi_ddl_txn_diagnostic(
                             txn_begin_line,
@@ -447,11 +527,7 @@ fn check_ddl_transactions(stmts: &[(usize, String)], diagnostics: &mut Vec<Diagn
                 }
                 in_txn = false;
             } else if in_txn {
-                if is_ddl(stmt) {
-                    ddl_count += 1;
-                } else if is_dml(stmt) {
-                    dml_count += 1;
-                }
+                counts.observe(stmt);
             }
         }
     }
@@ -483,6 +559,8 @@ fn fix_ddl_transactions(parts: &mut Vec<(usize, String)>, diagnostics: &mut Vec<
         let begin_line = parts[begin_idx].0;
         let mut ddl_indices = Vec::new();
         let mut dml_count = 0;
+        let mut counts = TxnCounts::default();
+        let mut has_savepoint = false;
         let mut commit_idx = None;
 
         let mut nested_begin_indices = Vec::new();
@@ -512,10 +590,16 @@ fn fix_ddl_transactions(parts: &mut Vec<(usize, String)>, diagnostics: &mut Vec<
             }
             if p.iter().any(is_begin) {
                 nested_begin_indices.push(j);
-            } else if p.iter().any(is_ddl) {
+                continue;
+            }
+            if p.iter().any(is_ddl) {
                 ddl_indices.push(j);
             } else if p.iter().any(is_dml) {
                 dml_count += 1;
+            }
+            has_savepoint |= p.iter().any(is_savepoint_stmt);
+            for stmt in &p {
+                counts.observe(stmt);
             }
         }
 
@@ -527,9 +611,41 @@ fn fix_ddl_transactions(parts: &mut Vec<(usize, String)>, diagnostics: &mut Vec<
             }
         };
 
-        let ddl_count = ddl_indices.len();
+        // With savepoints, statements undone by ROLLBACK TO no longer count.
+        let (ddl_count, dml_count) = if has_savepoint {
+            (counts.ddl, counts.dml)
+        } else {
+            (ddl_indices.len(), dml_count)
+        };
         let needs_split = ddl_count > 1 || (ddl_count >= 1 && dml_count >= 1);
         if !needs_split {
+            i = commit_idx + 1;
+            continue;
+        }
+
+        // Savepoints belong to one transaction, so splitting the block would
+        // leave SAVEPOINT, RELEASE, and ROLLBACK TO statements naming
+        // savepoints that no longer exist. Report it and leave the block
+        // as written.
+        if has_savepoint {
+            let begin_text = &parts[begin_idx].1;
+            if ddl_count > 1 {
+                diagnostics.push(multi_ddl_txn_diagnostic(
+                    begin_line,
+                    ddl_count,
+                    begin_text,
+                    FixResult::Unfixable,
+                ));
+            }
+            if ddl_count >= 1 && dml_count >= 1 {
+                diagnostics.push(mixed_ddl_dml_txn_diagnostic(
+                    begin_line,
+                    ddl_count,
+                    dml_count,
+                    begin_text,
+                    FixResult::Unfixable,
+                ));
+            }
             i = commit_idx + 1;
             continue;
         }
